@@ -1,3 +1,5 @@
+// Replay: держит на диске последние N минут экрана и звука, Ctrl+Alt+R сохраняет их в MP4.
+// Только системные API Windows 10/11: DXGI Desktop Duplication, Media Foundation, WASAPI.
 #define _WIN32_WINNT 0x0A00
 #define NTDDI_VERSION 0x0A000008
 #define NOMINMAX
@@ -38,7 +40,7 @@
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
 #endif
 
-
+// Всё, чего может не быть в заголовках MinGW, объявлено здесь.
 static const GUID kRateControl = {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
 static const GUID kMeanBitRate = {0xf7222374, 0x2144, 0x4815, {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
 static const GUID kMaxBitRate  = {0x9651eae4, 0x39b9, 0x4ebf, {0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}};
@@ -49,29 +51,30 @@ static const GUID kBindFlags   = {0xeacf97ad, 0x065c, 0x4408, {0xbe, 0xe3, 0xfd,
 static const IID kIidAllocator = {0x545b3a48, 0x3283, 0x4f62, {0x86, 0x6f, 0xa6, 0x2d, 0x8f, 0x59, 0x8f, 0x9f}};
 static const IID kIidDxgiBuffer = {0xe7174cfa, 0x1c9e, 0x48b1, {0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58}};
 static const IID kIidCodecApi = {0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}};
-constexpr UINT32 H264_MAIN = 77, PEAK_VBR = 1;
+constexpr UINT32 H264_MAIN = 77, HEVC_MAIN = 1, PEAK_VBR = 1;
+static const GUID kHevc = {0x43564548, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
-
-struct IDeviceManager : IUnknown {                
+// Порядок методов повторяет COM-интерфейсы Windows: менять его нельзя.
+struct IDeviceManager : IUnknown {                 // IMFDXGIDeviceManager
     virtual HRESULT STDMETHODCALLTYPE CloseDeviceHandle(HANDLE) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetVideoService(HANDLE, REFIID, void**) = 0;
     virtual HRESULT STDMETHODCALLTYPE LockDevice(HANDLE, REFIID, void**, BOOL) = 0;
     virtual HRESULT STDMETHODCALLTYPE OpenDeviceHandle(HANDLE*) = 0;
     virtual HRESULT STDMETHODCALLTYPE ResetDevice(IUnknown*, UINT) = 0;
 };
-struct IAllocator : IUnknown {                   
+struct IAllocator : IUnknown {                     // IMFVideoSampleAllocatorEx
     virtual HRESULT STDMETHODCALLTYPE SetDirectXManager(IUnknown*) = 0;
     virtual HRESULT STDMETHODCALLTYPE UninitializeSampleAllocator() = 0;
     virtual HRESULT STDMETHODCALLTYPE InitializeSampleAllocator(DWORD, IMFMediaType*) = 0;
     virtual HRESULT STDMETHODCALLTYPE AllocateSample(IMFSample**) = 0;
     virtual HRESULT STDMETHODCALLTYPE InitializeSampleAllocatorEx(DWORD, DWORD, IMFAttributes*, IMFMediaType*) = 0;
 };
-struct IDxgiBuffer : IUnknown {                
+struct IDxgiBuffer : IUnknown {                    // IMFDXGIBuffer
     virtual HRESULT STDMETHODCALLTYPE GetResource(REFIID, void**) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetSubresourceIndex(UINT*) = 0;
 };
 
-struct ICodec : IUnknown {                         
+struct ICodec : IUnknown {                         // ICodecAPI
     virtual HRESULT STDMETHODCALLTYPE IsSupported(const GUID*) = 0;
     virtual HRESULT STDMETHODCALLTYPE IsModifiable(const GUID*) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetParameterRange(const GUID*, VARIANT*, VARIANT*, VARIANT*) = 0;
@@ -110,9 +113,9 @@ template <class F> static F Proc(const wchar_t* dll, const char* name) {
     return module ? (F)(void*)GetProcAddress(module, name) : nullptr;
 }
 
-constexpr LONGLONG ONE_SEC = 10000000;          
+constexpr LONGLONG ONE_SEC = 10000000;           // единица времени Media Foundation: 100 нс
 constexpr UINT WM_TRAY = WM_APP + 1, WM_BALLOON = WM_APP + 2;
-constexpr UINT WM_OPEN_SETTINGS = WM_APP + 3, WM_SETTINGS_DONE = WM_APP + 4;
+constexpr UINT WM_OPEN_SETTINGS = WM_APP + 3, WM_SETTINGS_DONE = WM_APP + 4, WM_MENU = WM_APP + 5;
 constexpr int RATE = 48000, BLOCK = 960, MIXLEN = RATE;  // кольцо микшера: 1 секунда
 enum : uint32_t { REC_VIDEO = 1, REC_AUDIO = 2 };
 
@@ -121,8 +124,9 @@ static std::atomic<bool> g_run{true}, g_mic{false}, g_saving{false};
 static HWND g_wnd;
 static std::wstring g_outDir, g_tmpDir;
 
-static SRWLOCK g_infoLock = SRWLOCK_INIT;               
-static std::vector<BYTE> g_seq;              
+static SRWLOCK g_infoLock = SRWLOCK_INIT;                // параметры видеопотока для сохранения
+static std::vector<BYTE> g_seq;              // SPS + PPS (для H.265 ещё VPS)
+static bool g_hevc;
 static UINT g_width, g_height;
 
 static LONGLONG Now() {
@@ -141,12 +145,12 @@ struct Failure { HRESULT hr; const wchar_t* what; };
 static void Check(HRESULT hr, const wchar_t* what) { if (FAILED(hr)) throw Failure{hr, what}; }
 #define CHECK(x) Check((x), L"" #x)
 
-
+// ---------------------------------------------------------------- буфер на диске
 
 struct Segment {
     std::wstring path;
     LONGLONG first = 0, last = 0;
-    ~Segment() { DeleteFileW(path.c_str()); } 
+    ~Segment() { DeleteFileW(path.c_str()); }  // файл живёт, пока он кому-то нужен
 };
 using Segments = std::deque<std::shared_ptr<Segment>>;
 
@@ -190,8 +194,8 @@ public:
 };
 static Ring g_ring;
 
-
-static std::vector<BYTE> Headers(const BYTE* p, size_t n) {
+// SPS и PPS из потока H.264 Annex B
+static std::vector<BYTE> Headers(const BYTE* p, size_t n, bool hevc) {
     std::vector<BYTE> out;
     auto find = [&](size_t i) {
         for (; i + 3 <= n; ++i)
@@ -200,8 +204,8 @@ static std::vector<BYTE> Headers(const BYTE* p, size_t n) {
     };
     for (size_t s = find(0); s < n;) {
         size_t next = find(s + 3);
-        int type = s + 3 < n ? p[s + 3] & 31 : 0;
-        if (type == 7 || type == 8) {
+        int type = s + 3 < n ? (hevc ? (p[s + 3] >> 1) & 63 : p[s + 3] & 31) : 0;
+        if (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8) {  // VPS, SPS, PPS
             size_t end = next;
             while (end > s + 3 && !p[end - 1]) --end;
             const BYTE start[] = {0, 0, 0, 1};
@@ -213,7 +217,7 @@ static std::vector<BYTE> Headers(const BYTE* p, size_t n) {
     return out;
 }
 
-
+// ---------------------------------------------------------------- видео
 
 static bool FindOutput(ComPtr<IDXGIAdapter1>& adapter, DXGI_OUTPUT_DESC& desc) {
     ComPtr<IDXGIFactory1> factory;
@@ -255,7 +259,7 @@ static ComPtr<IMFMediaType> VideoType(const GUID& subtype, UINT w, UINT h) {
     return t;
 }
 
-static HRESULT ConfigureEncoder(IMFTransform* enc, IDeviceManager* manager, UINT w, UINT h) {
+static HRESULT ConfigureEncoder(IMFTransform* enc, IDeviceManager* manager, UINT w, UINT h, bool hevc) {
     ComPtr<IMFAttributes> attr;
     HRESULT hr = enc->GetAttributes(&attr);
     if (FAILED(hr)) return hr;
@@ -270,7 +274,7 @@ static HRESULT ConfigureEncoder(IMFTransform* enc, IDeviceManager* manager, UINT
             VARIANT v{};
             v.vt = VT_UI4;
             v.ulVal = value;
-            api->SetValue(&id, &v);         
+            api->SetValue(&id, &v);          // необязательные настройки
         };
         set(kRateControl, PEAK_VBR);
         set(kMeanBitRate, cfg.kbps * 1000);
@@ -278,36 +282,37 @@ static HRESULT ConfigureEncoder(IMFTransform* enc, IDeviceManager* manager, UINT
         set(kGopSize, cfg.fps * 2);
         set(kBFrames, 0);
     }
-    auto out = VideoType(MFVideoFormat_H264, w, h);
+    auto out = VideoType(hevc ? kHevc : MFVideoFormat_H264, w, h);
     out->SetUINT32(MF_MT_AVG_BITRATE, cfg.kbps * 1000);
-    out->SetUINT32(MF_MT_MPEG2_PROFILE, H264_MAIN);
+    out->SetUINT32(MF_MT_MPEG2_PROFILE, hevc ? HEVC_MAIN : H264_MAIN);
     out->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, cfg.fps * 2);
     hr = enc->SetOutputType(0, out.Get(), 0);
     if (FAILED(hr)) return hr;
     return enc->SetInputType(0, VideoType(MFVideoFormat_NV12, w, h).Get(), 0);
 }
 
-static ComPtr<IMFTransform> CreateEncoder(IDeviceManager* manager, UINT w, UINT h) {
-    MFT_REGISTER_TYPE_INFO info{MFMediaType_Video, MFVideoFormat_H264};
+static ComPtr<IMFTransform> CreateEncoder(IDeviceManager* manager, UINT w, UINT h, bool hevc) {
+    MFT_REGISTER_TYPE_INFO info{MFMediaType_Video, hevc ? kHevc : MFVideoFormat_H264};
     IMFActivate** found = nullptr;
     UINT32 count = 0;
     CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
                     nullptr, &info, &found, &count));
-    
+    // кодировщик чужой видеокарты отклонит наше устройство, тогда берётся следующий
     ComPtr<IMFTransform> result;
     HRESULT last = MF_E_TOPO_CODEC_NOT_FOUND;
     for (UINT32 i = 0; i < count; ++i) {
         if (!result) {
             ComPtr<IMFTransform> t;
             last = found[i]->ActivateObject(IID_PPV_ARGS(&t));
-            if (SUCCEEDED(last)) last = ConfigureEncoder(t.Get(), manager, w, h);
+            if (SUCCEEDED(last)) last = ConfigureEncoder(t.Get(), manager, w, h, hevc);
             if (SUCCEEDED(last)) result = t;
             else found[i]->ShutdownObject();
         }
         found[i]->Release();
     }
     CoTaskMemFree(found);
-    Check(result ? S_OK : last, L"кодировщик H.264 не найден или не принял ширину, высоту, битрейт");
+    Check(result ? S_OK : last, Tr(L"видеокарта не приняла настройки, уменьшите разрешение или FPS",
+                               L"the graphics card rejected the settings, lower the resolution or FPS"));
     return result;
 }
 
@@ -327,6 +332,7 @@ struct Video {
     ComPtr<IMFTransform> enc;
     ComPtr<IAllocator> alloc;
     UINT srcW = 0, srcH = 0, outW = 0, outH = 0;
+    bool hevc = false;
     LONGLONG retryAt = 0;
     bool haveFrame = false;
 
@@ -346,7 +352,7 @@ struct Video {
         td.SampleDesc.Count = 1;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         CHECK(dev->CreateTexture2D(&td, nullptr, desktop.ReleaseAndGetAddressOf()));
-        td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE; 
+        td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;  // чтобы нарисовать курсор через GDI
         CHECK(dev->CreateTexture2D(&td, nullptr, composed.ReleaseAndGetAddressOf()));
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
@@ -362,7 +368,7 @@ struct Video {
         iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         CHECK(vdev->CreateVideoProcessorInputView(composed.Get(), penum.Get(), &iv, inView.ReleaseAndGetAddressOf()));
 
-       
+        // сохранить пропорции, если разрешение экрана сменилось во время записи
         double k = std::min((double)outW / w, (double)outH / h);
         LONG dw = (LONG)(w * k + 0.5), dh = (LONG)(h * k + 0.5);
         RECT dst{(LONG)(outW - dw) / 2, (LONG)(outH - dh) / 2, 0, 0};
@@ -381,8 +387,16 @@ struct Video {
         haveFrame = false;
     }
 
+    // Уменьшает кадр с сохранением пропорций, если он больше предела.
+    void Limit(UINT maxW, UINT maxH) {
+        if (outW > maxW) { outH = (UINT)((ULONGLONG)outH * maxW / outW); outW = maxW; }
+        if (outH > maxH) { outW = (UINT)((ULONGLONG)outW * maxH / outH); outH = maxH; }
+        outW &= ~1u;
+        outH &= ~1u;
+    }
+
     void Init() {
-        if (!FindOutput(adapter, screen)) Check(E_FAIL, L"монитор не найден");
+        if (!FindOutput(adapter, screen)) Check(E_FAIL, Tr(L"монитор не найден", L"monitor not found"));
         CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                                 nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx));
@@ -399,18 +413,26 @@ struct Video {
 
         UINT w = screen.DesktopCoordinates.right - screen.DesktopCoordinates.left;
         UINT h = screen.DesktopCoordinates.bottom - screen.DesktopCoordinates.top;
-       
+        // заданные размеры берутся точно; пустой считается по пропорциям экрана
         outW = cfg.width;
         outH = cfg.height;
         if (!outW && !outH) { outW = w; outH = h; }
         else if (!outW) outW = (UINT)((ULONGLONG)w * outH / h);
         else if (!outH) outH = (UINT)((ULONGLONG)h * outW / w);
-        if (outW > 4096) { outH = (UINT)((ULONGLONG)outH * 4096 / outW); outW = 4096; }
-        if (outH > 4096) { outW = (UINT)((ULONGLONG)outW * 4096 / outH); outH = 4096; }
+        Limit(8192, 4320);
         outW &= ~1u;
         outH &= ~1u;
 
-        enc = CreateEncoder(manager.Get(), outW, outH);
+        // H.264, пока хватает его пределов (уровень 5.2), иначе H.265; не вышло, пробуем другой
+        ULONGLONG blocks = (ULONGLONG)((outW + 15) / 16) * ((outH + 15) / 16) * cfg.fps;
+        hevc = outW > 4096 || outH > 2304 || blocks > 2073600;
+        try {
+            enc = CreateEncoder(manager.Get(), outW, outH, hevc);
+        } catch (const Failure&) {
+            hevc = !hevc;
+            if (!hevc) Limit(4096, 4096);
+            enc = CreateEncoder(manager.Get(), outW, outH, hevc);
+        }
 
         using CreateAllocator = HRESULT(WINAPI*)(REFIID, void**);
         auto createAllocator = Proc<CreateAllocator>(L"mfplat.dll", "MFCreateVideoSampleAllocatorEx");
@@ -425,7 +447,7 @@ struct Video {
         Resize(w, h);
     }
 
-    
+    // Забирает новый кадр рабочего стола, если он есть. Иначе остаётся прошлый.
     void Grab() {
         if (!dup) {
             if (Now() < retryAt) return;
@@ -439,7 +461,7 @@ struct Video {
                 if (SUCCEEDED(o.As(o1)) && SUCCEEDED(o1->DuplicateOutput(dev.Get(), &dup))) screen = d;
                 break;
             }
-            if (!dup) return; 
+            if (!dup) return;  // экран UAC, блокировка и т. п.
         }
         DXGI_OUTDUPL_FRAME_INFO info;
         ComPtr<IDXGIResource> res;
@@ -475,7 +497,7 @@ struct Video {
 
     bool Submit(LONGLONG time) {
         ComPtr<IMFSample> sample;
-        if (FAILED(alloc->AllocateSample(&sample))) return false;
+        if (FAILED(alloc->AllocateSample(&sample))) return false;  // все кадры заняты: пропуск
         ComPtr<IMFMediaBuffer> buffer;
         ComPtr<IDxgiBuffer> dxgi;
         ComPtr<ID3D11Texture2D> nv12;
@@ -541,7 +563,7 @@ struct Video {
         DWORD size;
         CHECK(buffer->Lock(&data, nullptr, &size));
         if (key) {
-            auto h = Headers(data, size);
+            auto h = Headers(data, size, hevc);
             if (h.empty()) {
                 ComPtr<IMFMediaType> type;
                 UINT32 n = 0;
@@ -567,15 +589,16 @@ struct Video {
             Guard g(g_infoLock);
             g_seq.clear();
             g_width = outW;
+            g_hevc = hevc;
             g_height = outH;
         }
-        g_ring.Clear();  
+        g_ring.Clear();  // новый кодировщик: старые кадры с ним несовместимы
         CHECK(enc->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
         CHECK(enc->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
 
         const LONGLONG step = ONE_SEC / cfg.fps;
         LONGLONG next = Now();
-        int wanted = 0; 
+        int wanted = 0;  // сколько кадров кодировщик готов принять
         while (g_run) {
             for (;;) {
                 ComPtr<IMFMediaEvent> ev;
@@ -587,8 +610,8 @@ struct Video {
                 CHECK(ev->GetType(&type));
                 CHECK(ev->GetStatus(&status));
                 CHECK(status);
-                if ((DWORD)type == 601) ++wanted;           
-                else if ((DWORD)type == 602) Output();      
+                if ((DWORD)type == 601) ++wanted;           // METransformNeedInput
+                else if ((DWORD)type == 602) Output();      // METransformHaveOutput
             }
             LONGLONG now = Now();
             if (now < next) {
@@ -598,8 +621,15 @@ struct Video {
                 WaitForSingleObject(timer, 100);
                 continue;
             }
+            if (wanted <= 0 && now - next < step) {
+                LARGE_INTEGER due;
+                due.QuadPart = -ONE_SEC / 1000;
+                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer, 100);
+                continue;
+            }
             next += step;
-            if (now - next > ONE_SEC) next = now + step; 
+            if (now - next > ONE_SEC) next = now + step;  // после сна компьютера
             CHECK(dev->GetDeviceRemovedReason());
             if (wanted > 0) {
                 Grab();
@@ -623,7 +653,7 @@ static DWORD WINAPI VideoThread(void*) {
         } catch (const Failure& f) {
             if (!reported) {
                 wchar_t text[256];
-                wsprintfW(text, L"Ошибка видеозаписи 0x%08X: %.180s", (unsigned)f.hr, f.what);
+                wsprintfW(text, Tr(L"Ошибка видеозаписи 0x%08X: %.180s", L"Video capture error 0x%08X: %.180s"), (unsigned)f.hr, f.what);
                 Notify(text);
                 reported = true;
             }
@@ -635,7 +665,7 @@ static DWORD WINAPI VideoThread(void*) {
     return 0;
 }
 
-
+// ---------------------------------------------------------------- звук
 
 struct Source {
     EDataFlow flow;
@@ -654,7 +684,7 @@ struct Source {
         next = -1;
     }
 
-    
+    // Открывает устройство по умолчанию; переоткрывает, если пользователь его сменил.
     bool Sync(IMMDeviceEnumerator* devices) {
         ComPtr<IMMDevice> device;
         LPWSTR raw = nullptr;
@@ -689,7 +719,7 @@ struct Source {
             UINT64 qpc = 0;
             hr = capture->GetBuffer(&data, &frames, &flags, nullptr, &qpc);
             if (FAILED(hr)) break;
-            LONGLONG pos = ((LONGLONG)qpc - origin) * 48 / 10000;  
+            LONGLONG pos = ((LONGLONG)qpc - origin) * 48 / 10000;  // номер сэмпла на общей шкале
             if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) pos = next;
             if (next < 0 || llabs(pos - next) > RATE / 25) next = pos;
             if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
@@ -728,7 +758,8 @@ static DWORD WINAPI AudioThread(void*) {
                         mic.Close();
                         micWarned = false;
                     } else if (!mic.Sync(devices.Get()) && !micWarned) {
-                        Notify(L"Микрофон недоступен. Проверьте устройство и настройки конфиденциальности Windows.");
+                        Notify(Tr(L"Микрофон недоступен. Проверьте устройство и настройки конфиденциальности Windows.",
+                                  L"Microphone unavailable. Check the device and Windows privacy settings."));
                         micWarned = true;
                     }
                 }
@@ -736,7 +767,7 @@ static DWORD WINAPI AudioThread(void*) {
                 mic.Read(mix.data(), origin, emitted);
 
                 LONGLONG now = (Now() - origin) * 48 / 10000;
-                if (now - emitted > 5 * RATE) {  
+                if (now - emitted > 5 * RATE) {  // после сна компьютера
                     std::fill(mix.begin(), mix.end(), 0);
                     emitted = now / BLOCK * BLOCK - RATE / 5;
                 }
@@ -759,14 +790,14 @@ static DWORD WINAPI AudioThread(void*) {
     return 0;
 }
 
-
+// ---------------------------------------------------------------- сохранение в MP4
 
 template <class F>
 static void ForEachRecord(const Segments& list, F&& fn) {
     for (auto& segment : list) {
         FILE* f = _wfopen(segment->path.c_str(), L"rb");
         if (!f) continue;
-        std::unique_ptr<FILE, int (*)(FILE*)> closer(f, fclose);  
+        std::unique_ptr<FILE, int (*)(FILE*)> closer(f, fclose);  // закрыть и при исключении
         Rec r;
         while (fread(&r, sizeof r, 1, f) == 1 && r.size < 64u * 1024 * 1024) {
             long after = ftell(f) + (long)r.size;
@@ -811,17 +842,19 @@ static void SaveMp4(const Segments& list, LONGLONG from, const std::wstring& pat
     ForEachRecord(list, [&](const Rec& r, FILE*) {
         if (start < 0 && r.kind == REC_VIDEO && r.key && r.time >= from) start = r.time;
     });
-    Check(start < 0 ? E_FAIL : S_OK, L"запись ещё не накоплена, подождите пару секунд");
+    Check(start < 0 ? E_FAIL : S_OK, Tr(L"запись ещё не накоплена, подождите пару секунд", L"nothing recorded yet, wait a few seconds"));
 
     std::vector<BYTE> seq;
     UINT w, h;
+    bool hevc;
     {
         Guard g(g_infoLock);
         seq = g_seq;
+        hevc = g_hevc;
         w = g_width;
         h = g_height;
     }
-    Check(seq.empty() ? E_FAIL : S_OK, L"нет заголовков H.264");
+    Check(seq.empty() ? E_FAIL : S_OK, Tr(L"нет заголовков видео", L"no video headers"));
 
     ComPtr<IMFAttributes> attr;
     CHECK(MFCreateAttributes(&attr, 1));
@@ -829,20 +862,20 @@ static void SaveMp4(const Segments& list, LONGLONG from, const std::wstring& pat
     ComPtr<IMFSinkWriter> writer;
     CHECK(MFCreateSinkWriterFromURL(path.c_str(), nullptr, attr.Get(), &writer));
 
-    auto video = VideoType(MFVideoFormat_H264, w, h);
+    auto video = VideoType(hevc ? kHevc : MFVideoFormat_H264, w, h);
     video->SetUINT32(MF_MT_AVG_BITRATE, cfg.kbps * 1000);
-    video->SetUINT32(MF_MT_MPEG2_PROFILE, H264_MAIN);
+    video->SetUINT32(MF_MT_MPEG2_PROFILE, hevc ? HEVC_MAIN : H264_MAIN);
     video->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, seq.data(), (UINT32)seq.size());
     DWORD vs, as;
     CHECK(writer->AddStream(video.Get(), &vs));
-    CHECK(writer->SetInputMediaType(vs, video.Get(), nullptr));  
+    CHECK(writer->SetInputMediaType(vs, video.Get(), nullptr));  // видео копируется без перекодирования
     CHECK(writer->AddStream(AudioType(MFAudioFormat_AAC, 20000).Get(), &as));
     auto pcm = AudioType(MFAudioFormat_PCM, RATE * 4);
     pcm->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
     CHECK(writer->SetInputMediaType(as, pcm.Get(), nullptr));
     CHECK(writer->BeginWriting());
 
-   
+    // Звук пишется на диск чуть позже видео, поэтому видеокадры ждут его в короткой очереди.
     struct Frame { LONGLONG time; bool key; std::vector<BYTE> data; };
     std::deque<Frame> queue;
     auto flush = [&](LONGLONG upTo, size_t keep) {
@@ -859,12 +892,12 @@ static void SaveMp4(const Segments& list, LONGLONG from, const std::wstring& pat
         data.resize(r.size);
         if (fread(data.data(), 1, r.size, f) != r.size) return;
         if (r.kind == REC_VIDEO) {
-            if (r.time == start && Headers(data.data(), data.size()).empty())
+            if (r.time == start && Headers(data.data(), data.size(), hevc).empty())
                 data.insert(data.begin(), seq.begin(), seq.end());
             queue.push_back({r.time, r.key != 0, data});
-            flush(-1, 60);
+            flush(-1, cfg.fps * 2);
         } else {
-            flush(r.time, 60);
+            flush(r.time, cfg.fps * 2);
             WriteSample(writer.Get(), as, data, r.time - start, BLOCK * ONE_SEC / RATE, false);
         }
     });
@@ -885,12 +918,12 @@ static DWORD WINAPI SaveThread(void*) {
     SHCreateDirectoryExW(nullptr, TrimSlash(g_outDir).c_str(), nullptr);
     try {
         SaveMp4(g_ring.Snapshot(), from, path);
-        Notify(std::wstring(L"Сохранено: ") + name);
+        Notify(std::wstring(Tr(L"Сохранено: ", L"Saved: ")) + name);
         MessageBeep(MB_ICONASTERISK);
     } catch (const Failure& f) {
         DeleteFileW(path.c_str());
         wchar_t text[256];
-        wsprintfW(text, L"Не удалось сохранить (0x%08X): %.180s", (unsigned)f.hr, f.what);
+        wsprintfW(text, Tr(L"Не удалось сохранить (0x%08X): %.180s", L"Saving failed (0x%08X): %.180s"), (unsigned)f.hr, f.what);
         Notify(text);
     }
     CoUninitialize();
@@ -898,7 +931,7 @@ static DWORD WINAPI SaveThread(void*) {
     return 0;
 }
 
-
+// ---------------------------------------------------------------- трей и запуск
 
 static HANDLE g_saver;
 
@@ -934,12 +967,13 @@ static void StopRecording() {
     g_ring.Clear();
 }
 
-
+// Создаёт папку для временных файлов и убирает остатки после аварийного завершения.
 static void PrepareTemp() {
     g_tmpDir = AddSlash(cfg.tmpDir) + L"ReplayBuffer\\";
     SHCreateDirectoryExW(nullptr, TrimSlash(g_tmpDir).c_str(), nullptr);
     if (GetFileAttributesW(g_tmpDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        Notify(L"Папка временных файлов недоступна, используется системная.");
+        Notify(Tr(L"Папка временных файлов недоступна, используется системная.",
+                  L"Temporary folder is unavailable, using the system one."));
         g_tmpDir = AddSlash(DefaultTmpDir()) + L"ReplayBuffer\\";
         CreateDirectoryW(g_tmpDir.c_str(), nullptr);
     }
@@ -961,12 +995,13 @@ static void RegisterKeys() {
     for (int i = 0; i < 2; ++i) {
         if (!(keys[i] & 0xFF)) continue;
         if (!RegisterHotKey(g_wnd, i + 1, ((keys[i] >> 8) & 0xFF) | MOD_NOREPEAT, keys[i] & 0xFF))
-            Notify(KeyName(keys[i]) + L" занято другой программой. Выберите другое сочетание в настройках.");
+            Notify(KeyName(keys[i]) + Tr(L" занято другой программой. Выберите другое сочетание в настройках.",
+                                         L" is used by another program. Choose another hotkey in settings."));
     }
 }
 
 static void SetTip() {
-    std::wstring tip = L"Replay: " + KeyName(cfg.keySave) + L" сохраняет запись";
+    std::wstring tip = L"Replay: " + KeyName(cfg.keySave) + Tr(L" сохраняет запись", L" saves the replay");
     lstrcpynW(g_icon.szTip, tip.c_str(), ARRAYSIZE(g_icon.szTip));
 }
 
@@ -1003,26 +1038,27 @@ static void OpenSettings() {
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe, &line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        Notify(L"Не удалось открыть настройки.");
+        Notify(Tr(L"Не удалось открыть настройки.", L"Could not open settings."));
         return;
     }
     AllowSetForegroundWindow(pi.dwProcessId);
     CloseHandle(pi.hThread);
-    UnregisterKeys();  
+    UnregisterKeys();  // чтобы в окне можно было назначить те же сочетания
     g_settingsOpen = true;
     HANDLE waiter = CreateThread(nullptr, 0, WaitSettings, pi.hProcess, 0, nullptr);
     if (waiter) CloseHandle(waiter);
 }
 
-
+// Применяет настройки без перезапуска программы.
 static void Reload() {
     Join(g_saver);
     Config next = ReadConfig();
-   
+    // буфер сбрасывается, только если изменилось то, что влияет на саму запись
     bool restart = next.fps != cfg.fps || next.kbps != cfg.kbps || next.width != cfg.width ||
                    next.height != cfg.height || next.monitor != cfg.monitor || next.tmpDir != cfg.tmpDir;
     if (restart) StopRecording();
     cfg = next;
+    g_lang = cfg.lang;
     g_mic = cfg.mic != 0;
     g_outDir = AddSlash(cfg.outDir);
     if (restart) {
@@ -1036,20 +1072,19 @@ static void Reload() {
 }
 
 static void Menu() {
-    HMENU m = CreatePopupMenu();
-    std::wstring save = L"Сохранить последние " + std::to_wstring(cfg.minutes) + L" мин\t" + KeyName(cfg.keySave);
-    std::wstring quit = L"Выйти без сохранения\t" + KeyName(cfg.keyExit);
-    AppendMenuW(m, MF_STRING, 1, save.c_str());
-    AppendMenuW(m, MF_STRING | (g_mic ? MF_CHECKED : 0), 2, L"Записывать микрофон");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 3, L"Открыть папку с записями");
-    AppendMenuW(m, MF_STRING, 4, L"Настройки…");
-    AppendMenuW(m, MF_STRING, 5, quit.c_str());
-    POINT p;
-    GetCursorPos(&p);
-    SetForegroundWindow(g_wnd);
-    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, nullptr);
-    DestroyMenu(m);
+    std::wstring save = Tr(L"Сохранить последние ", L"Save the last ") + std::to_wstring(cfg.minutes) +
+                        Tr(L" мин", L" min");
+    tray::Show(g_wnd, WM_MENU, cfg.theme, {
+        {1, save, KeyName(cfg.keySave), false},
+        {2, Tr(L"Записывать микрофон", L"Record microphone"), L"", g_mic.load()},
+        {0, L"", L"", false},
+        {3, Tr(L"Открыть папку с записями", L"Open replays folder"), L"", false},
+        {4, Tr(L"Настройки…", L"Settings…"), L"", false},
+        {5, Tr(L"Выйти без сохранения", L"Exit without saving"), KeyName(cfg.keyExit), false},
+    });
+}
+
+static void MenuCommand(int cmd) {
     if (cmd == 1) Save();
     if (cmd == 2) {
         g_mic = !g_mic;
@@ -1075,6 +1110,10 @@ static LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp == WM_RBUTTONUP) Menu();
         return 0;
     }
+    if (msg == WM_MENU) {
+        MenuCommand((int)wp);
+        return 0;
+    }
     if (msg == WM_OPEN_SETTINGS) {
         OpenSettings();
         return 0;
@@ -1095,6 +1134,7 @@ static LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_DESTROY) {
+        tray::Close();
         if (g_settingsOpen)
             if (HWND open = FindWindowW(kSettingsClass, nullptr)) PostMessageW(open, WM_CLOSE, 0, 0);
         UnregisterKeys();
@@ -1102,7 +1142,7 @@ static LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         PostQuitMessage(0);
         return 0;
     }
-    if (g_taskbarCreated && msg == g_taskbarCreated) AddIcon(); 
+    if (g_taskbarCreated && msg == g_taskbarCreated) AddIcon();  // перезапуск Проводника
     return DefWindowProcW(wnd, msg, wp, lp);
 }
 
@@ -1110,21 +1150,24 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     if (wcsstr(GetCommandLineW(), L"\" --settings") || wcsstr(GetCommandLineW(), L".exe --settings"))
         return ui::Run(instance);
     CreateMutexW(nullptr, TRUE, L"Local\\ReplayBufferApp");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {  // повторный запуск открывает настройки
         AllowSetForegroundWindow(ASFW_ANY);
         if (HWND running = FindWindowW(L"ReplayWindow", nullptr)) PostMessageW(running, WM_OPEN_SETTINGS, 0, 0);
         return 0;
     }
     auto setDpi = Proc<BOOL(WINAPI*)(HANDLE)>(L"user32.dll", "SetProcessDpiAwarenessContext");
-    if (setDpi) setDpi((HANDLE)-4); 
+    if (setDpi) setDpi((HANDLE)-4);  // координаты курсора в физических пикселях
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    g_lang = ReadConfig().lang;
     if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
-        MessageBoxW(nullptr, L"Media Foundation недоступна (в Windows N установите Media Feature Pack).", L"Replay", MB_ICONERROR);
+        MessageBoxW(nullptr, Tr(L"Media Foundation недоступна (в Windows N установите Media Feature Pack).",
+                           L"Media Foundation is unavailable (on Windows N install the Media Feature Pack)."), L"Replay", MB_ICONERROR);
         return 1;
     }
     const bool firstRun = !HasSettings();
     if (firstRun) WriteInt(L"mic", 0);
     cfg = ReadConfig();
+    g_lang = cfg.lang;
     g_mic = cfg.mic != 0;
     g_outDir = AddSlash(cfg.outDir);
 
