@@ -1,13 +1,10 @@
-// Настройки Replay: хранение в реестре и окно настроек.
-// Окно работает в отдельном процессе (Replay.exe --settings), поэтому после
-// закрытия вся занятая им память освобождается.
 #pragma once
 
 constexpr wchar_t kRegKey[] = L"Software\\ReplayBuffer";
 constexpr wchar_t kSettingsClass[] = L"ReplaySettings";
 constexpr int EXIT_SAVED = 10;
 
-static std::atomic<int> g_lang{0};  // 0: русский, 1: английский
+static std::atomic<int> g_lang{0};  
 static const wchar_t* Tr(const wchar_t* ru, const wchar_t* en) { return g_lang ? en : ru; }
 
 static int SystemLanguage() { return (GetUserDefaultUILanguage() & 0x3FF) == LANG_RUSSIAN ? 0 : 1; }
@@ -21,7 +18,7 @@ static Palette Colors(int theme) {
             RGB(148, 148, 164), RGB(99, 102, 241), RGB(62, 62, 74)};
 }
 
-// Горячая клавиша: биты 0-7 код клавиши, 8-15 MOD_*, 16 признак "расширенной" клавиши.
+
 struct Config {
     int minutes = 5, fps = 30, kbps = 8000, width = 0, height = 0, monitor = 0, mic = 0;
     int lang = 0, theme = 0;
@@ -51,8 +48,6 @@ static std::wstring DefaultTmpDir() {
     GetTempPathW(MAX_PATH, tmp);
     return TrimSlash(tmp);
 }
-
-// ---------------------------------------------------------------- реестр
 
 static int ReadInt(const wchar_t* name, int def, int lo, int hi) {
     DWORD value = 0, size = sizeof value;
@@ -111,7 +106,6 @@ static void WriteConfig(const Config& c) {
     WriteText(L"tmpDir", c.tmpDir);
 }
 
-// ---------------------------------------------------------------- названия клавиш
 
 static std::wstring KeyName(DWORD key) {
     UINT vk = key & 0xFF, mods = (key >> 8) & 0xFF;
@@ -129,7 +123,7 @@ static std::wstring KeyName(DWORD key) {
     return s + Tr(L"клавиша ", L"key ") + std::to_wstring(vk);
 }
 
-// ---------------------------------------------------------------- рисование
+
 
 static HFONT MakeFont(int pixels, int weight) {
     return CreateFontW(-pixels, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -157,9 +151,7 @@ static void DwmSet(HWND wnd, DWORD attribute, DWORD value, DWORD fallback = 0) {
     if (set && FAILED(set(wnd, attribute, &value, sizeof value)) && fallback) set(wnd, fallback, &value, sizeof value);
 }
 
-// ---------------------------------------------------------------- меню в трее
 
-// Своё всплывающее меню: стандартное меню Windows нельзя надёжно перекрасить.
 namespace tray {
 
 struct Item { int id; std::wstring text, hint; bool checked; };  // id 0: разделитель
@@ -188,7 +180,7 @@ static int HitTest(int y) {
 static void Close() {
     HWND wnd = s_menu;
     if (!wnd) return;
-    s_menu = nullptr;  // DestroyWindow снова вызовет WM_ACTIVATE
+    s_menu = nullptr; 
     DestroyWindow(wnd);
     DeleteObject(s_font);
 }
@@ -269,7 +261,7 @@ static LRESULT CALLBACK MenuProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE && wnd == s_menu) Close();  // щелчок мимо меню
+        if (LOWORD(wp) == WA_INACTIVE && wnd == s_menu) Close();  
         return 0;
     }
     return DefWindowProcW(wnd, msg, wp, lp);
@@ -301,7 +293,7 @@ static void Show(HWND owner, UINT message, int theme, std::vector<Item> items) {
                              owner, nullptr, instance, nullptr);
     if (!s_menu) return;
 
-    // масштаб того монитора, на котором открывается меню
+
     using GetDpi = UINT(WINAPI*)(HWND);
     auto getDpi = (GetDpi)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
     HDC dc = GetDC(s_menu);
@@ -331,9 +323,9 @@ static void Show(HWND owner, UINT message, int theme, std::vector<Item> items) {
     SetFocus(s_menu);
 }
 
-}  // namespace tray
+}  
 
-// ---------------------------------------------------------------- окно настроек
+
 
 namespace ui {
 
@@ -385,14 +377,14 @@ static void Round(HDC dc, const RECT& r, COLORREF fill, COLORREF border, int rad
     DeleteObject(pen);
 }
 
-// Применяет язык и тему к открытому окну сразу, ещё до сохранения.
+
 static void Restyle() {
     g_lang = s_cfg.lang;
     s_c = Colors(s_cfg.theme);
     s_error.clear();
     if (s_fieldBrush) DeleteObject(s_fieldBrush);
     s_fieldBrush = CreateSolidBrush(s_c.field);
-    DwmSet(s_wnd, 20, s_cfg.theme == 0, 19);  // тёмный или светлый заголовок
+    DwmSet(s_wnd, 20, s_cfg.theme == 0, 19);  
     SendMessageW(s_wnd, WM_NCACTIVATE, FALSE, 0);
     SendMessageW(s_wnd, WM_NCACTIVATE, TRUE, 0);
     SetWindowTextW(s_wnd, Tr(L"Replay: настройки", L"Replay: settings"));
@@ -403,11 +395,11 @@ static std::wstring GetText(int id) {
     wchar_t text[1024] = {};
     GetWindowTextW(GetDlgItem(s_wnd, id), text, 1024);
     std::wstring s = text;
-    size_t a = s.find_first_not_of(L" \""), b = s.find_last_not_of(L" \"");  // пути из Проводника идут в кавычках
+    size_t a = s.find_first_not_of(L" \""), b = s.find_last_not_of(L" \"");  
     return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1);
 }
 
-// Поле ввода горячей клавиши: щёлкнуть и нажать нужное сочетание.
+
 static DWORD* KeyValue(int id) { return id == ID_KEYSAVE ? &s_cfg.keySave : &s_cfg.keyExit; }
 
 static LRESULT CALLBACK KeyProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -437,13 +429,13 @@ static LRESULT CALLBACK KeyProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (GetKeyState(VK_MENU) < 0) mods |= MOD_ALT;
         if (GetKeyState(VK_SHIFT) < 0) mods |= MOD_SHIFT;
         if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN) return 0;
-        if (vk == VK_F4 && mods == MOD_ALT) break;  // Alt+F4 закрывает окно
+        if (vk == VK_F4 && mods == MOD_ALT) break; 
         if (!mods && (vk == VK_ESCAPE || vk == VK_RETURN)) {
             PostMessageW(s_wnd, WM_COMMAND, vk == VK_ESCAPE ? IDCANCEL : IDOK, 0);
             return 0;
         }
         if (!mods && (vk == VK_BACK || vk == VK_DELETE)) *KeyValue(id) = 0;
-        else if (mods || (vk >= VK_F1 && vk <= VK_F24))  // одиночная буква мешала бы печатать
+        else if (mods || (vk >= VK_F1 && vk <= VK_F24))  
             *KeyValue(id) = vk | mods << 8 | ((lp >> 24) & 1) << 16;
         InvalidateRect(wnd, nullptr, TRUE);
         return 0;
@@ -471,7 +463,7 @@ static void DrawButton(const DRAWITEMSTRUCT* d) {
     int id = d->CtlID;
     Fill(dc, r, s_c.back);
     bool focus = (d->itemState & ODS_FOCUS) != 0, down = (d->itemState & ODS_SELECTED) != 0;
-    if (id == ID_MIC) {  // переключатель
+    if (id == ID_MIC) {  
         int h = Px(22), top = (r.bottom - h) / 2;
         RECT pill{r.left, top, r.left + Px(42), top + h};
         Round(dc, pill, s_cfg.mic ? s_c.accent : s_c.field,
@@ -550,7 +542,7 @@ static void Browse(int id) {
 }
 
 static bool Fail(int id, const std::wstring& message) {
-    s_error = message;  // строка ошибки в самом окне, в цветах темы
+    s_error = message;  
     InvalidateRect(s_wnd, nullptr, FALSE);
     MessageBeep(MB_ICONWARNING);
     SetFocus(GetDlgItem(s_wnd, id));
@@ -595,7 +587,7 @@ static bool Apply() {
         !Number(ID_MINUTES, Tr(L"Длительность", L"Duration"), 1, 60, false, c.minutes) ||
         !Number(ID_MONITOR, Tr(L"Монитор", L"Monitor"), 1, 16, true, c.monitor))
         return false;
-    c.width &= ~1;  // кодировщику нужны чётные размеры
+    c.width &= ~1;  
     c.height &= ~1;
     if (c.keySave && (c.keySave & 0xFFFF) == (c.keyExit & 0xFFFF))
         return Fail(ID_KEYEXIT, Tr(L"Для сохранения и выхода нужны разные сочетания клавиш.",
@@ -695,7 +687,7 @@ static int Run(HINSTANCE instance) {
     HDC screen = GetDC(nullptr);
     s_scale = GetDeviceCaps(screen, LOGPIXELSY) / 96.0;
     ReleaseDC(nullptr, screen);
-    s_scale = std::min(s_scale, (work.bottom - work.top) / (H + 48.0));  // должно влезть в экран
+    s_scale = std::min(s_scale, (work.bottom - work.top) / (H + 48.0));  
 
     s_font = MakeFont(Px(14), FW_NORMAL);
     s_bold = MakeFont(Px(13), FW_SEMIBOLD);
@@ -732,7 +724,7 @@ static int Run(HINSTANCE instance) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        // Enter на кнопке нажимает её, а не "Сохранить"
+       
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
             int id = GetDlgCtrlID(msg.hwnd);
             if (id == IDCANCEL || (id >= ID_BROWSE_OUT && id <= ID_LIGHT)) {
@@ -752,4 +744,4 @@ static int Run(HINSTANCE instance) {
     return s_result;
 }
 
-}  // namespace ui
+}
